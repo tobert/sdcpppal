@@ -137,7 +137,11 @@ By default, images go to `$XDG_DATA_HOME/sdcpppal/outputs` (i.e. `~/.local/share
 ```toml
 sdcpp_host = "http://localhost:1234"
 output_dir = "~/Pictures/sdcpppal"
+inline_images = true     # also return each image inline (JPEG preview)
+inline_max_side = 1024   # px, longest side of the preview
 ```
+
+By default `generate_image` saves the full-resolution file *and* returns a JPEG preview as MCP image content, so chat clients that render tool images show it inline and vision models can look at the result. Pass `inline=false` (or set `inline_images = false` / `--no-inline`) for paths only.
 
 ## License
 

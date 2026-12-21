@@ -376,3 +376,115 @@ class TestPollJob:
             f"report_progress called {ctx.progress_calls}x; expected 2 "
             "(one per non-terminal poll). Terminal cycle must skip progress."
         )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Inline image content
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _png_bytes(w: int, h: int, mode: str = "RGB") -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new(mode, (w, h), (200, 30, 30) if mode == "RGB" else (200, 30, 30, 128)).save(
+        buf, format="PNG"
+    )
+    return buf.getvalue()
+
+
+class TestInlinePreview:
+    def _decode(self, b64: str):
+        import io
+
+        from PIL import Image
+
+        return Image.open(io.BytesIO(base64.standard_b64decode(b64)))
+
+    def test_downscales_to_max_side(self):
+        b64, mime = S._inline_preview(_png_bytes(2048, 1024), 512)
+        assert mime == "image/jpeg"
+        assert self._decode(b64).size == (512, 256)
+
+    def test_never_upscales(self):
+        b64, _ = S._inline_preview(_png_bytes(256, 128), 1024)
+        assert self._decode(b64).size == (256, 128)
+
+    def test_alpha_flattened(self):
+        b64, mime = S._inline_preview(_png_bytes(64, 64, "RGBA"), 1024)
+        assert mime == "image/jpeg"
+        assert self._decode(b64).mode == "RGB"
+
+
+@pytest.mark.asyncio
+class TestGenerateImageInline:
+    def _fake_server(self, monkeypatch, n_images=1):
+        png = base64.standard_b64encode(_png_bytes(1536, 1536)).decode()
+
+        async def fake_post(path, body):
+            return {"id": "j1"}
+
+        async def fake_get(path):
+            return {
+                "id": "j1",
+                "status": "completed",
+                "result": {
+                    "output_format": "png",
+                    "images": [{"index": i, "b64_json": png} for i in range(n_images)],
+                },
+            }
+
+        monkeypatch.setattr(S, "_post_json", fake_post)
+        monkeypatch.setattr(S, "_get_json", fake_get)
+        monkeypatch.setattr(S, "DEFAULT_POLL_INTERVAL", 0.0)
+
+    async def _call(self, args):
+        from fastmcp import Client
+
+        async with Client(S.mcp) as c:
+            return await c.call_tool_mcp("generate_image", args)
+
+    async def test_inline_by_default(self, tmp_path, monkeypatch):
+        self._fake_server(monkeypatch, n_images=2)
+        monkeypatch.setattr(S, "_inline_default", True)
+        r = await self._call({"prompt": "a cat", "output_dir": str(tmp_path)})
+        kinds = [c.type for c in r.content]
+        assert kinds == ["text", "image", "image"]
+        assert r.content[1].mimeType == "image/jpeg"
+        assert r.structuredContent["count"] == 2
+        assert r.structuredContent["inline"] is True
+        for p in r.structuredContent["paths"]:
+            assert Path(p).read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"  # full-res original on disk
+
+    async def test_inline_false_paths_only(self, tmp_path, monkeypatch):
+        self._fake_server(monkeypatch)
+        r = await self._call({"prompt": "a cat", "output_dir": str(tmp_path), "inline": False})
+        assert [c.type for c in r.content] == ["text"]
+        assert r.structuredContent["inline"] is False
+
+    async def test_config_default_off(self, tmp_path, monkeypatch):
+        self._fake_server(monkeypatch)
+        monkeypatch.setattr(S, "_inline_default", False)
+        r = await self._call({"prompt": "a cat", "output_dir": str(tmp_path)})
+        assert [c.type for c in r.content] == ["text"]
+
+    async def test_error_still_plain(self, monkeypatch):
+        r = await self._call({"prompt": "   "})
+        assert "error" in r.content[0].text
+
+
+class TestJobDuration:
+    def test_prefers_elapsed_ms(self):
+        job = {"started": 1797842222650, "completed": 1797842224653, "progress": {"elapsed_ms": 2003}}
+        assert S._job_duration_seconds(job) == 2.003
+
+    def test_epoch_ms_timestamps(self):
+        assert S._job_duration_seconds({"started": 1797842222650, "completed": 1797842224650}) == 2.0
+
+    def test_epoch_seconds_timestamps(self):
+        assert S._job_duration_seconds({"started": 1797842222, "completed": 1797842224}) == 2.0
+
+    def test_missing(self):
+        assert S._job_duration_seconds({}) is None

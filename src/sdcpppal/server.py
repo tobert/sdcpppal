@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import io
+import json
 import logging
 import os
 import re
@@ -21,7 +23,8 @@ from typing import Any
 import httpx
 from dotenv import load_dotenv
 from fastmcp import Context, FastMCP
-from mcp.types import ToolAnnotations
+from fastmcp.tools import ToolResult
+from mcp.types import ImageContent, TextContent, ToolAnnotations
 
 from sdcpppal import __version__
 
@@ -40,6 +43,10 @@ DEFAULT_POLL_INTERVAL = 0.5  # seconds
 DEFAULT_POLL_TIMEOUT = 600.0  # 10 minutes
 
 MAX_INPUT_IMAGE_SIZE = 20 * 1024 * 1024  # 20 MB per input image
+
+# Inline previews returned as MCP image content alongside the saved files.
+DEFAULT_INLINE_MAX_SIDE = 1024  # px; previews are never upscaled
+INLINE_JPEG_QUALITY = 85
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 
@@ -312,11 +319,67 @@ def _write_images(
     return written
 
 
+def _job_duration_seconds(job: dict[str, Any]) -> float | None:
+    """Wall time of a finished job, in seconds.
+
+    Newer sd-server builds report `progress.elapsed_ms` and epoch-millisecond
+    `started`/`completed`; older ones used epoch seconds. Values above 1e11
+    can't be epoch seconds (that's year 5138), so treat them as ms.
+    """
+    elapsed_ms = (job.get("progress") or {}).get("elapsed_ms")
+    if isinstance(elapsed_ms, (int, float)):
+        return round(elapsed_ms / 1000.0, 3)
+    started, completed = job.get("started"), job.get("completed")
+    if not (started and completed):
+        return None
+    delta = float(completed) - float(started)
+    if float(completed) > 1e11:
+        delta /= 1000.0
+    return round(delta, 3)
+
+
+def _inline_preview(data: bytes, max_side: int) -> tuple[str, str]:
+    """Return (base64, mime) for an inline preview of an encoded image.
+
+    Downscales so the longest side is at most `max_side` and re-encodes as
+    JPEG to keep the payload small. If the image can't be decoded, the
+    original bytes are passed through with a mime type guessed from magic.
+    """
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as im:
+            im.load()
+            if max(im.size) > max_side > 0:
+                im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            if im.mode not in ("RGB", "L"):
+                bg = Image.new("RGB", im.size, (255, 255, 255))
+                rgba = im.convert("RGBA")
+                bg.paste(rgba, mask=rgba.getchannel("A"))
+                im = bg
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=INLINE_JPEG_QUALITY, optimize=True)
+            return base64.standard_b64encode(buf.getvalue()).decode(), "image/jpeg"
+    except Exception as e:  # pragma: no cover - defensive fallback
+        logger.warning("inline preview failed, passing original through: %s", e)
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            mime = "image/png"
+        elif data[:3] == b"\xff\xd8\xff":
+            mime = "image/jpeg"
+        elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            mime = "image/webp"
+        else:
+            mime = "application/octet-stream"
+        return base64.standard_b64encode(data).decode(), mime
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # HTTP client
 # ─────────────────────────────────────────────────────────────────────────────
 
 _sdcpp_host: str = os.environ.get("SDCPP_HOST") or DEFAULT_SDCPP_HOST
+_inline_default: bool = True
+_inline_max_side: int = DEFAULT_INLINE_MAX_SIDE
 _client: httpx.AsyncClient | None = None
 _client_lock = asyncio.Lock()
 
@@ -442,12 +505,15 @@ async def generate_image(
     output_format: str = "png",
     output_compression: int | None = None,
     timeout: float = DEFAULT_POLL_TIMEOUT,
+    inline: bool | None = None,
     ctx: Context | None = None,
-) -> dict[str, Any]:
+) -> ToolResult | dict[str, Any]:
     """Generate image(s) from a prompt via stable-diffusion.cpp.
 
     Submits a job to the running sd-server, polls until completion, writes
-    images to disk, and returns the paths.
+    images to disk, and returns the paths. By default each image is also
+    returned inline (as MCP image content: a JPEG preview, longest side
+    capped) so the chat can show it and you can look at it.
 
     Args:
         prompt: The text prompt to generate from. Required.
@@ -480,6 +546,9 @@ async def generate_image(
         output_format: "png", "jpeg", or "webp".
         output_compression: 0-100 for jpeg/webp.
         timeout: Max seconds to wait for the job to complete.
+        inline: Return the images inline as image content (default: on,
+                configurable via `inline_images` in config.toml). Set False
+                to get only the file paths.
 
     Returns a dict with `paths`, `count`, `job_id`, `status`, `model`, timing,
     and the submitted prompt/seed/dimensions for reproducibility.
@@ -575,11 +644,9 @@ async def generate_image(
     actual_format = result.get("output_format") or output_format
     paths = _write_images(images, out_dir, actual_format, prefix)
 
-    duration = None
-    if job.get("started") and job.get("completed"):
-        duration = float(job["completed"]) - float(job["started"])
+    duration = _job_duration_seconds(job)
 
-    return {
+    meta = {
         "paths": [str(p) for p in paths],
         "count": len(paths),
         "job_id": job_id,
@@ -593,6 +660,18 @@ async def generate_image(
         ),
         "duration_seconds": duration,
     }
+
+    if inline is None:
+        inline = _inline_default
+    content: list[TextContent | ImageContent] = [
+        TextContent(type="text", text=json.dumps(meta))
+    ]
+    if inline:
+        for p in paths:
+            data, mime = _inline_preview(p.read_bytes(), _inline_max_side)
+            content.append(ImageContent(type="image", data=data, mimeType=mime))
+    meta["inline"] = bool(inline)
+    return ToolResult(content=content, structured_content=meta)
 
 
 @mcp.tool(annotations=READONLY, timeout=15.0)
@@ -660,7 +739,7 @@ def server_info() -> dict[str, Any]:
         "default_output_dir": str(_default_output_dir) if _default_output_dir else None,
         "features": [
             "generate_image", "img2img", "inpaint", "control_net",
-            "ref_images", "lora", "capabilities_discovery",
+            "ref_images", "lora", "capabilities_discovery", "inline_images",
         ],
     }
 
@@ -691,6 +770,7 @@ def _load_config() -> dict:
 
 def main() -> None:
     global _project_root, _sdcpp_host, _default_output_dir
+    global _inline_default, _inline_max_side
 
     logging.basicConfig(
         level=logging.INFO,
@@ -707,6 +787,17 @@ def main() -> None:
         "--output-dir",
         default=None,
         help="Default output dir (default: $XDG_DATA_HOME/sdcpppal/outputs)",
+    )
+    parser.add_argument(
+        "--no-inline",
+        action="store_true",
+        help="Don't return generated images inline by default (paths only)",
+    )
+    parser.add_argument(
+        "--inline-max-side",
+        type=int,
+        default=None,
+        help=f"Longest side in px of inline previews (default {DEFAULT_INLINE_MAX_SIDE})",
     )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     args = parser.parse_args()
@@ -731,6 +822,15 @@ def main() -> None:
         _default_output_dir = _xdg_default_output_dir()
 
     _default_output_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.no_inline:
+        _inline_default = False
+    elif "inline_images" in config:
+        _inline_default = bool(config["inline_images"])
+    if args.inline_max_side is not None:
+        _inline_max_side = args.inline_max_side
+    elif config.get("inline_max_side"):
+        _inline_max_side = int(config["inline_max_side"])
     _project_root = Path.cwd().resolve()
 
     logger.info("sd-server host: %s", _sdcpp_host)
