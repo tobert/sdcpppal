@@ -21,6 +21,7 @@ dependencies = [
     "fastmcp>=3.0.1",
     "mcp[cli]>=1.26.0",
     "python-dotenv>=1.2.1",
+    "pillow>=11",
 ]
 
 [project.optional-dependencies]

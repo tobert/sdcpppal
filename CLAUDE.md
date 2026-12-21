@@ -68,9 +68,11 @@ sdcpppal does **not** spawn or manage `sd-server`. It points at a running instan
 
 Unlike Ollama, which can load multiple models on demand, sd-server loads **one** model at startup into VRAM. `get_current_model()` reports what's loaded; sdcpppal has no affordance to switch it from inside MCP.
 
-### Output policy: path-only, XDG default, workspace opt-in
+### Output policy: files on disk + inline previews, XDG default, workspace opt-in
 
-`generate_image` writes images to disk and returns paths. No base64-in-response mode.
+`generate_image` always writes the full-resolution images to disk and returns their paths (JSON text + `structuredContent`). By default it also returns each image as MCP `ImageContent`: a JPEG preview (longest side ≤ `inline_max_side`, default 1024, never upscaled, alpha flattened onto white) so chat UIs can render it and vision models can see it. Turn it off per call with `inline=false`, or globally with `inline_images = false` / `--no-inline`.
+
+Many clients (e.g. DeepSeek Harness) show tool-result images only to the model, not the user. So the tool description, the server `instructions`, and a second text block in every result tell the model it MUST show images in its reply as `![alt](</abs/path.png>)`; the result's `display_markdown` field carries those lines ready to paste. Models also tend to pass a relative `output_dir` meaning "my workspace", but it resolves against the server's CWD (in dsh: the profile dir), so the description asks for absolute paths.
 
 - `output_dir=None` → `$XDG_DATA_HOME/sdcpppal/outputs` (default)
 - `output_dir="./generated"` (relative) → resolved under CWD so other workspace-scoped MCPs can read the output
@@ -109,7 +111,7 @@ Per `examples/server/api.md` "Optional Field Semantics":
 
 ### Async job polling
 
-`_poll_job` pulls `/sdcpp/v1/jobs/{id}` every 500ms (default). Terminal states: `completed | failed | cancelled`. It reports status transitions via `ctx.info` and elapsed-vs-timeout via `ctx.report_progress` (the server doesn't expose a real denoising-step progress fraction).
+`_poll_job` pulls `/sdcpp/v1/jobs/{id}` every 500ms (default). Terminal states: `completed | failed | cancelled`. It reports status transitions via `ctx.info` and elapsed-vs-timeout via `ctx.report_progress`. Newer sd-server builds expose a `progress` object (`completed`/`total`/`stage`/`elapsed_ms`) and epoch-**ms** `started`/`completed` timestamps; `_job_duration_seconds` handles both old and new.
 
 ### No cancel tool in v0.1
 
@@ -171,6 +173,8 @@ Without the version bump, uv may serve a stale cached wheel even with `--force`.
 ```toml
 sdcpp_host = "http://localhost:1234"
 output_dir = "~/Pictures/sdcpppal"
+inline_images = true     # return previews as MCP image content
+inline_max_side = 1024   # px, longest side of the preview
 ```
 
 CLI flags override config file values:
@@ -179,6 +183,8 @@ CLI flags override config file values:
 |--------|-------------|
 | `--sdcpp-host URL` | Override `SDCPP_HOST` env |
 | `--output-dir DIR` | Default output directory |
+| `--no-inline` | Paths only by default (no inline previews) |
+| `--inline-max-side PX` | Longest side of inline previews |
 | `--debug` | Debug logging |
 
 ## sd-server capabilities gotchas
