@@ -72,6 +72,8 @@ Unlike Ollama, which can load multiple models on demand, sd-server loads **one**
 
 `generate_image` always writes the full-resolution images to disk and returns their paths (JSON text + `structuredContent`). By default it also returns each image as MCP `ImageContent`: a JPEG preview (longest side ≤ `inline_max_side`, default 1024, never upscaled, alpha flattened onto white) so chat UIs can render it and vision models can see it. Turn it off per call with `inline=false`, or globally with `inline_images = false` / `--no-inline`.
 
+Many clients (e.g. DeepSeek Harness) show tool-result images only to the model, not the user. So the tool description, the server `instructions`, and a second text block in every result tell the model it MUST show images in its reply as `![alt](</abs/path.png>)`; the result's `display_markdown` field carries those lines ready to paste. Models also tend to pass a relative `output_dir` meaning "my workspace", but it resolves against the server's CWD (in dsh: the profile dir), so the description asks for absolute paths.
+
 - `output_dir=None` → `$XDG_DATA_HOME/sdcpppal/outputs` (default)
 - `output_dir="./generated"` (relative) → resolved under CWD so other workspace-scoped MCPs can read the output
 - `output_dir="/abs/path"` → used as-is

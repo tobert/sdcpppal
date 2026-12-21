@@ -319,6 +319,22 @@ def _write_images(
     return written
 
 
+def _markdown_alt(text: str, max_len: int = 80) -> str:
+    """Single-line markdown alt text with brackets removed."""
+    alt = re.sub(r"[\[\]\n\r]+", " ", text).strip()
+    alt = re.sub(r"\s+", " ", alt)
+    return (alt[: max_len - 1] + "…") if len(alt) > max_len else (alt or "generated image")
+
+
+def _display_reminder(lines: list[str]) -> str:
+    return (
+        "IMPORTANT: the user has NOT seen these images. The image content in "
+        "this result is visible only to you. In your reply, show each image "
+        "you are presenting by including its markdown line exactly as given "
+        "(keep the angle brackets around the path):\n" + "\n".join(lines)
+    )
+
+
 def _job_duration_seconds(job: dict[str, Any]) -> float | None:
     """Wall time of a finished job, in seconds.
 
@@ -476,7 +492,22 @@ async def _poll_job(
 # Server
 # ─────────────────────────────────────────────────────────────────────────────
 
-mcp = FastMCP("sdcpppal")
+DISPLAY_RULE = (
+    "The user CANNOT see generated images until you show them. Image content "
+    "in a generate_image result is visible only to you, not to the user. "
+    "After generating, you MUST show every image you are presenting in your "
+    "reply as a markdown image with its absolute path in angle brackets, "
+    "exactly like: ![short description](</absolute/path/to/image.png>). "
+    "Never only mention a path, and never assume an image already appeared."
+)
+OUTPUT_DIR_RULE = (
+    "Pass output_dir as an ABSOLUTE path inside the user's workspace (for "
+    "example <workspace>/Attachments) when the user should be able to keep or "
+    "open the file. A relative output_dir resolves against this server's own "
+    "working directory, which is usually NOT your workspace."
+)
+
+mcp = FastMCP("sdcpppal", instructions=DISPLAY_RULE + "\n\n" + OUTPUT_DIR_RULE)
 
 
 @mcp.tool(timeout=DEFAULT_POLL_TIMEOUT + 30.0)
@@ -510,10 +541,19 @@ async def generate_image(
 ) -> ToolResult | dict[str, Any]:
     """Generate image(s) from a prompt via stable-diffusion.cpp.
 
+    REQUIRED AFTER EVERY CALL: the user cannot see the result until you show
+    it. The image content this tool returns is visible only to you. Show each
+    image you present in your reply as a markdown image with its absolute
+    path in angle brackets: ![short description](</absolute/path/to/image.png>).
+    The result includes these markdown lines ready to paste.
+
+    Pass output_dir as an ABSOLUTE path inside the user's workspace when they
+    should keep or open the file; relative paths resolve against this
+    server's working directory, which is usually not your workspace.
+
     Submits a job to the running sd-server, polls until completion, writes
-    images to disk, and returns the paths. By default each image is also
-    returned inline (as MCP image content: a JPEG preview, longest side
-    capped) so the chat can show it and you can look at it.
+    images to disk, and returns the absolute paths plus a JPEG preview of
+    each image (longest side capped) so you can check what you made.
 
     Args:
         prompt: The text prompt to generate from. Required.
@@ -538,10 +578,11 @@ async def generate_image(
             forwarded to sd-server verbatim (not sandboxed to CWD like
             image inputs) — sd-server's own filesystem access governs
             what's loadable.
-        output_dir: Where to write images. If None → XDG default
-                    (~/.local/share/sdcpppal/outputs). Relative paths resolve
-                    under the workspace (CWD), so other MCPs sharing the
-                    workspace can see generated files.
+        output_dir: Where to write images. Use an ABSOLUTE path inside the
+                    user's workspace when they should keep or open the file.
+                    If None → server default (~/.local/share/sdcpppal/outputs).
+                    Relative paths resolve against this server's working
+                    directory, which is usually NOT your workspace.
         filename_prefix: Filename stem. Defaults to a slug of the prompt.
         output_format: "png", "jpeg", or "webp".
         output_compression: 0-100 for jpeg/webp.
@@ -663,8 +704,11 @@ async def generate_image(
 
     if inline is None:
         inline = _inline_default
+    alt = _markdown_alt(filename_prefix or prompt)
+    meta["display_markdown"] = [f"![{alt}](<{p}>)" for p in paths]
     content: list[TextContent | ImageContent] = [
-        TextContent(type="text", text=json.dumps(meta))
+        TextContent(type="text", text=json.dumps(meta)),
+        TextContent(type="text", text=_display_reminder(meta["display_markdown"])),
     ]
     if inline:
         for p in paths:

@@ -451,8 +451,13 @@ class TestGenerateImageInline:
         monkeypatch.setattr(S, "_inline_default", True)
         r = await self._call({"prompt": "a cat", "output_dir": str(tmp_path)})
         kinds = [c.type for c in r.content]
-        assert kinds == ["text", "image", "image"]
-        assert r.content[1].mimeType == "image/jpeg"
+        assert kinds == ["text", "text", "image", "image"]
+        assert r.content[2].mimeType == "image/jpeg"
+        md = r.structuredContent["display_markdown"]
+        assert md == [f"![a cat](<{p}>)" for p in r.structuredContent["paths"]]
+        reminder = r.content[1].text
+        assert "has NOT seen" in reminder
+        assert all(line in reminder for line in md)
         assert r.structuredContent["count"] == 2
         assert r.structuredContent["inline"] is True
         for p in r.structuredContent["paths"]:
@@ -461,14 +466,16 @@ class TestGenerateImageInline:
     async def test_inline_false_paths_only(self, tmp_path, monkeypatch):
         self._fake_server(monkeypatch)
         r = await self._call({"prompt": "a cat", "output_dir": str(tmp_path), "inline": False})
-        assert [c.type for c in r.content] == ["text"]
+        # No previews, but the user still needs to be shown the image.
+        assert [c.type for c in r.content] == ["text", "text"]
+        assert r.structuredContent["display_markdown"][0] in r.content[1].text
         assert r.structuredContent["inline"] is False
 
     async def test_config_default_off(self, tmp_path, monkeypatch):
         self._fake_server(monkeypatch)
         monkeypatch.setattr(S, "_inline_default", False)
         r = await self._call({"prompt": "a cat", "output_dir": str(tmp_path)})
-        assert [c.type for c in r.content] == ["text"]
+        assert [c.type for c in r.content] == ["text", "text"]
 
     async def test_error_still_plain(self, monkeypatch):
         r = await self._call({"prompt": "   "})
@@ -488,3 +495,35 @@ class TestJobDuration:
 
     def test_missing(self):
         assert S._job_duration_seconds({}) is None
+
+
+class TestDisplayRule:
+    def test_markdown_alt_sanitized(self):
+        assert S._markdown_alt("a [weird]\nprompt") == "a weird prompt"
+        assert S._markdown_alt("") == "generated image"
+        assert len(S._markdown_alt("x" * 200)) == 80
+
+    @pytest.mark.asyncio
+    async def test_rule_in_tool_description_and_instructions(self):
+        from fastmcp import Client
+
+        async with Client(S.mcp) as c:
+            tool = [t for t in await c.list_tools() if t.name == "generate_image"][0]
+            assert "cannot see the result until you show" in tool.description
+            assert "ABSOLUTE" in tool.description
+        assert "CANNOT see generated images" in S.mcp.instructions
+
+    @pytest.mark.asyncio
+    async def test_paths_with_spaces_wrapped(self, tmp_path, monkeypatch):
+        TestGenerateImageInline()._fake_server(monkeypatch)
+        from fastmcp import Client
+
+        out = tmp_path / "My Vault" / "Attachments"
+        async with Client(S.mcp) as c:
+            r = await c.call_tool_mcp(
+                "generate_image",
+                {"prompt": "x", "output_dir": str(out), "filename_prefix": "Bruno - noir", "inline": False},
+            )
+        (line,) = r.structuredContent["display_markdown"]
+        assert line.startswith("![Bruno - noir](<" + str(out))
+        assert line.endswith(".png>)")
